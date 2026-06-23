@@ -1,0 +1,1097 @@
+     1→'use client'
+     2→
+     3→import { useState, useMemo, useCallback, useRef, useEffect } from 'react'
+     4→import { analyze } from '@/lib/roulette-analysis'
+     5→import {
+     6→  runEnsemble, updateLearning, captureVotes, loadModels, saveModels, resetLearning, createModels,
+     7→  TOTAL_MODELS, MODEL_CATEGORIES,
+     8→} from '@/lib/ai-ensemble'
+     9→import type { AIModel, EnsembleResult, ModelOutput } from '@/lib/ai-ensemble'
+    10→import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
+    11→import { Button } from '@/components/ui/button'
+    12→import { Textarea } from '@/components/ui/textarea'
+    13→import { Label } from '@/components/ui/label'
+    14→import { Badge } from '@/components/ui/badge'
+    15→import { Separator } from '@/components/ui/separator'
+    16→import { Progress } from '@/components/ui/progress'
+    17→import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+    18→import {
+    19→  Disc3, Activity, TrendingUp, TrendingDown, ShieldAlert, ShieldCheck,
+    20→  Gauge, Crosshair, Ban, Eye, EyeOff, Zap, Target,
+    21→  AlertTriangle, FlaskConical, Scale, Layers, Clock, Repeat, Flame,
+    22→  Undo2, Trash2, ClipboardPaste, ChevronDown, ChevronUp, X, Cpu, Brain, Trophy, RotateCcw,
+    23→} from 'lucide-react'
+    24→import type { AnalysisResult } from '@/lib/roulette-analysis'
+    25→
+    26→type Outcome = 'WIN' | 'MISS'
+    27→
+    28→interface Entry {
+    29→  outcome: Outcome
+    30→  number: number // 0-36
+    31→  ts: number
+    32→}
+    33→
+    34→// Roulette wheel colors
+    35→const RED_NUMS = new Set([1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36])
+    36→function numColor(n: number): string {
+    37→  if (n === 0) return 'bg-emerald-600'
+    38→  return RED_NUMS.has(n) ? 'bg-rose-600' : 'bg-zinc-800 dark:bg-zinc-700'
+    39→}
+    40→
+    41→export default function Home() {
+    42→  const [entries, setEntries] = useState<Entry[]>([])
+    43→  const [showPaste, setShowPaste] = useState(false)
+    44→  const [pasteText, setPasteText] = useState('')
+    45→  const [showFullAnalysis, setShowFullAnalysis] = useState(false)
+    46→  const [showAIModels, setShowAIModels] = useState(false)
+    47→  const historyRef = useRef<HTMLDivElement>(null)
+    48→
+    49→  // AI models with learning state (persisted to localStorage).
+    50→  // Use lazy initializer so we hydrate on first render without a setState-in-effect.
+    51→  const [models, setModels] = useState<AIModel[]>(() => loadModels())
+    52→  // Store the ensemble's votes BEFORE the latest entry, so we can learn when a new entry arrives
+    53→  const previousVotesRef = useRef<Map<string, ModelOutput>>(new Map())
+    54→  const previousEntryCountRef = useRef<number>(0)
+    55→
+    56→  // Persist models whenever they change
+    57→  useEffect(() => {
+    58→    saveModels(models)
+    59→  }, [models])
+    60→
+    61→  // Build raw sequence string for the classical analysis engine
+    62→  const rawData = useMemo(() => entries.map((e) => e.outcome.toLowerCase()).join(','), [entries])
+    63→  const result = useMemo<AnalysisResult>(() => analyze(rawData), [rawData])
+    64→
+    65→  // Build bit array for the AI ensemble
+    66→  const bits = useMemo(() => entries.map((e) => e.outcome === 'WIN' ? 1 : 0), [entries])
+    67→
+    68→  // Run the AI ensemble
+    69→  const ensemble: EnsembleResult | null = useMemo(() => {
+    70→    if (bits.length < 2) return null
+    71→    return runEnsemble(bits, models)
+    72→  }, [bits, models])
+    73→
+    74→  // LEARNING: when a new entry arrives, evaluate previous predictions
+    75→  useEffect(() => {
+    76→    if (bits.length === 0) return
+    77→    // Only learn when entries grow by exactly 1 (not on undo/clear/import-bulk)
+    78→    if (bits.length === previousEntryCountRef.current + 1) {
+    79→      const actual = bits[bits.length - 1] as 0 | 1
+    80→      setModels((prev) => updateLearning(prev, previousVotesRef.current, actual))
+    81→    }
+    82→    previousEntryCountRef.current = bits.length
+    83→    // Capture current votes for next-time learning
+    84→    if (ensemble) {
+    85→      previousVotesRef.current = captureVotes(ensemble.votes)
+    86→    }
+    87→  }, [bits, ensemble])
+    88→
+    89→  const addEntry = useCallback((outcome: Outcome, number: number) => {
+    90→    setEntries((prev) => [...prev, { outcome, number, ts: Date.now() }])
+    91→  }, [])
+    92→
+    93→  const undo = useCallback(() => {
+    94→    setEntries((prev) => prev.slice(0, -1))
+    95→  }, [])
+    96→
+    97→  const clearAll = useCallback(() => {
+    98→    setEntries([])
+    99→    previousVotesRef.current = new Map()
+   100→    previousEntryCountRef.current = 0
+   101→  }, [])
+   102→
+   103→  const resetAI = useCallback(() => {
+   104→    setModels(resetLearning())
+   105→    previousVotesRef.current = new Map()
+   106→  }, [])
+   107→
+   108→  const importPaste = useCallback(() => {
+   109→    // Parse pasted text — supports "win"/"miss" tokens
+   110→    const tokens = pasteText.toUpperCase().split(/[^A-Z0-9]+/).filter(Boolean)
+   111→    const newEntries: Entry[] = []
+   112→    for (const t of tokens) {
+   113→      if (t.startsWith('W')) newEntries.push({ outcome: 'WIN', number: -1, ts: Date.now() })
+   114→      else if (t.startsWith('M')) newEntries.push({ outcome: 'MISS', number: -1, ts: Date.now() })
+   115→    }
+   116→    if (newEntries.length) {
+   117→      setEntries((prev) => [...prev, ...newEntries])
+   118→      setPasteText('')
+   119→      setShowPaste(false)
+   120→    }
+   121→  }, [pasteText])
+   122→
+   123→  // Auto-scroll history to latest
+   124→  useEffect(() => {
+   125→    if (historyRef.current) {
+   126→      historyRef.current.scrollLeft = historyRef.current.scrollWidth
+   127→    }
+   128→  }, [entries])
+   129→
+   130→  const wins = entries.filter((e) => e.outcome === 'WIN').length
+   131→  const misses = entries.filter((e) => e.outcome === 'MISS').length
+   132→
+   133→  return (
+   134→    <div className="min-h-screen flex flex-col bg-background">
+   135→      {/* Header */}
+   136→      <header className="border-b border-border/60 bg-card/40 backdrop-blur sticky top-0 z-20">
+   137→        <div className="max-w-5xl mx-auto px-3 sm:px-4 py-3 flex items-center gap-3">
+   138→          <div className="size-9 rounded-full bg-gradient-to-br from-rose-500 to-amber-500 flex items-center justify-center shadow-lg shadow-rose-500/20 shrink-0">
+   139→            <Disc3 className="size-5 text-white" />
+   140→          </div>
+   141→          <div className="flex-1 min-w-0">
+   142→            <h1 className="text-base sm:text-lg font-bold tracking-tight truncate flex items-center gap-1.5">
+   143→              The Roulette Survivor X
+   144→              <Brain className="size-4 text-fuchsia-500 shrink-0" />
+   145→            </h1>
+   146→            <p className="text-[11px] text-muted-foreground truncate">
+   147→              {TOTAL_MODELS} AI Models · Self-Learning Ensemble · Survival First
+   148→            </p>
+   149→          </div>
+   150→          <div className="hidden sm:flex items-center gap-2 text-xs">
+   151→            <Badge variant="outline" className="border-fuchsia-500/40 text-fuchsia-600 dark:text-fuchsia-400">
+   152→              <Cpu className="size-3 mr-1" /> {TOTAL_MODELS} AI
+   153→            </Badge>
+   154→            <Badge variant="outline" className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400 tabular-nums">
+   155→              {wins}W
+   156→            </Badge>
+   157→            <Badge variant="outline" className="border-rose-500/40 text-rose-600 dark:text-rose-400 tabular-nums">
+   158→              {misses}M
+   159→            </Badge>
+   160→          </div>
+   161→        </div>
+   162→      </header>
+   163→
+   164→      <main className="flex-1 max-w-5xl w-full mx-auto px-3 sm:px-4 py-4 space-y-4">
+   165→        {/* AI ENSEMBLE RECOMMENDATION — the primary output */}
+   166→        <AIEnsembleCard ensemble={ensemble} entryCount={entries.length} onToggleModels={() => setShowAIModels((s) => !s)} showModels={showAIModels} />
+   167→
+   168→        {/* Action buttons row */}
+   169→        <div className="flex flex-wrap gap-2">
+   170→          <Button variant="outline" size="sm" onClick={undo} disabled={entries.length === 0}>
+   171→            <Undo2 className="size-3.5 mr-1.5" /> Undo
+   172→          </Button>
+   173→          <Button variant="outline" size="sm" onClick={clearAll} disabled={entries.length === 0}>
+   174→            <Trash2 className="size-3.5 mr-1.5" /> Clear
+   175→          </Button>
+   176→          <Button variant="outline" size="sm" onClick={() => setShowPaste((s) => !s)}>
+   177→            <ClipboardPaste className="size-3.5 mr-1.5" /> {showPaste ? 'Hide' : 'Paste'} sequence
+   178→          </Button>
+   179→          <Button variant="outline" size="sm" onClick={resetAI} className="text-fuchsia-600 dark:text-fuchsia-400">
+   180→            <RotateCcw className="size-3.5 mr-1.5" /> Reset AI Learning
+   181→          </Button>
+   182→          {entries.length > 0 && (
+   183→            <Button variant="ghost" size="sm" onClick={() => setShowFullAnalysis((s) => !s)} className="ml-auto">
+   184→              {showFullAnalysis ? <><ChevronUp className="size-3.5 mr-1.5" /> Hide</> : <><ChevronDown className="size-3.5 mr-1.5" /> Show</>} classical analysis
+   185→            </Button>
+   186→          )}
+   187→        </div>
+   188→
+   189→        {/* Paste mode */}
+   190→        {showPaste && (
+   191→          <Card>
+   192→            <CardContent className="p-4 space-y-3">
+   193→              <Label className="text-xs">Paste existing sequence (e.g. <code className="bg-muted px-1 rounded">win, miss, miss, win</code>)</Label>
+   194→              <Textarea
+   195→                value={pasteText}
+   196→                onChange={(e) => setPasteText(e.target.value)}
+   197→                placeholder="win, miss, miss, win, win, miss, ..."
+   198→                className="min-h-[80px] font-mono text-sm"
+   199→              />
+   200→              <Button size="sm" onClick={importPaste} disabled={!pasteText.trim()}>
+   201→                <ClipboardPaste className="size-3.5 mr-1.5" /> Import
+   202→              </Button>
+   203→              <p className="text-[11px] text-muted-foreground">Note: pasted entries won&apos;t have number info — only WIN/MISS outcome is used for analysis.</p>
+   204→            </CardContent>
+   205→          </Card>
+   206→        )}
+   207→
+   208→        {/* WIN buttons 0-36 */}
+   209→        <NumberGrid label="WIN" outcome="WIN" onPick={addEntry} />
+   210→
+   211→        {/* MISS buttons 0-36 */}
+   212→        <NumberGrid label="MISS" outcome="MISS" onPick={addEntry} />
+   213→
+   214→        {/* History */}
+   215→        {entries.length > 0 ? (
+   216→          <Card>
+   217→            <CardHeader className="pb-2">
+   218→              <CardTitle className="text-sm flex items-center gap-2">
+   219→                <Activity className="size-4 text-rose-500" /> History
+   220→                <span className="text-xs text-muted-foreground font-normal ml-auto">
+   221→                  oldest → newest (scroll →)
+   222→                </span>
+   223→              </CardTitle>
+   224→            </CardHeader>
+   225→            <CardContent>
+   226→              <div ref={historyRef} className="flex gap-1.5 overflow-x-auto pb-2 custom-scroll">
+   227→                {entries.map((e, i) => (
+   228→                  <div
+   229→                    key={i}
+   230→                    className={`shrink-0 size-9 rounded-md flex flex-col items-center justify-center text-white text-[10px] font-bold relative ${
+   231→                      e.outcome === 'WIN' ? 'bg-emerald-600' : 'bg-rose-600'
+   232→                    } ${i === entries.length - 1 ? 'ring-2 ring-amber-400 ring-offset-1 ring-offset-background' : ''}`}
+   233→                    title={`${e.outcome}${e.number >= 0 ? ` · ${e.number}` : ''}`}
+   234→                  >
+   235→                    <span className="leading-none">{e.outcome === 'WIN' ? 'W' : 'M'}</span>
+   236→                    {e.number >= 0 && <span className="leading-none text-[9px] opacity-90 mt-0.5">{e.number}</span>}
+   237→                  </div>
+   238→                ))}
+   239→              </div>
+   240→              <div className="flex flex-wrap gap-3 mt-2 text-xs text-muted-foreground">
+   241→                <span>Latest: <strong className="text-foreground">{entries[entries.length - 1].outcome}{entries[entries.length - 1].number >= 0 ? ` ${entries[entries.length - 1].number}` : ''}</strong></span>
+   242→                <span>Current streak: <strong className="text-foreground">{result.current.currentStreak}</strong></span>
+   243→                <span>Win rate: <strong className="text-foreground">{result.overview.winRate.toFixed(1)}%</strong></span>
+   244→              </div>
+   245→            </CardContent>
+   246→          </Card>
+   247→        ) : (
+   248→          <Card className="border-dashed">
+   249→            <CardContent className="p-8 text-center text-muted-foreground">
+   250→              <Crosshair className="size-10 mx-auto mb-2 opacity-40" />
+   251→              <p className="text-sm">Click any <span className="text-emerald-600 dark:text-emerald-400 font-semibold">WIN</span> or <span className="text-rose-600 dark:text-rose-400 font-semibold">MISS</span> number button above to log your first spin.</p>
+   252→              <p className="text-xs mt-1 opacity-70">The system will instantly tell you when to BET, WAIT, or SKIP.</p>
+   253→            </CardContent>
+   254→          </Card>
+   255→        )}
+   256→
+   257→        {/* AI Model Votes Panel (collapsible) */}
+   258→        {showAIModels && ensemble && entries.length >= 2 && (
+   259→          <ModelVotesPanel ensemble={ensemble} />
+   260→        )}
+   261→
+   262→        {/* Full analysis (collapsible, classical engine) */}
+   263→        {showFullAnalysis && entries.length > 0 && !result.error && (
+   264→          <Results result={result} />
+   265→        )}
+   266→      </main>
+   267→
+   268→      {/* Sticky Footer */}
+   269→      <footer className="border-t border-border/60 bg-card/40 mt-auto">
+   270→        <div className="max-w-5xl mx-auto px-3 sm:px-4 py-3 text-[11px] text-muted-foreground flex flex-col sm:flex-row items-center justify-between gap-1.5">
+   271→          <p className="flex items-center gap-1.5">
+   272→            <ShieldAlert className="size-3 text-amber-500" />
+   273→            For research only. Roulette outcomes are random. No prediction is ever guaranteed.
+   274→          </p>
+   275→          <p className="opacity-70">Survival First, Profit Second</p>
+   276→        </div>
+   277→      </footer>
+   278→    </div>
+   279→  )
+   280→}
+   281→
+   282→// =================== Number Grid (0-36) ===================
+   283→function NumberGrid({ label, outcome, onPick }: { label: string; outcome: Outcome; onPick: (o: Outcome, n: number) => void }) {
+   284→  const isWin = outcome === 'WIN'
+   285→  return (
+   286→    <Card className={isWin ? 'border-emerald-500/30' : 'border-rose-500/30'}>
+   287→      <CardHeader className="pb-2 pt-3">
+   288→        <CardTitle className="text-sm flex items-center gap-2">
+   289→          <span className={`size-3 rounded-full ${isWin ? 'bg-emerald-500' : 'bg-rose-500'}`} />
+   290→          {label} — tap the number that came up
+   291→        </CardTitle>
+   292→      </CardHeader>
+   293→      <CardContent className="pt-0">
+   294→        <div className="grid grid-cols-7 sm:grid-cols-10 md:grid-cols-[repeat(19,minmax(0,1fr))] gap-1.5">
+   295→          {Array.from({ length: 37 }, (_, n) => n).map((n) => (
+   296→            <button
+   297→              key={n}
+   298→              onClick={() => onPick(outcome, n)}
+   299→              className={`relative h-10 rounded-md font-bold text-sm text-white transition-all active:scale-90 hover:scale-105 hover:shadow-md ${
+   300→                isWin
+   301→                  ? 'bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700'
+   302→                  : 'bg-rose-600 hover:bg-rose-500 active:bg-rose-700'
+   303→              }`}
+   304→              aria-label={`${label} ${n}`}
+   305→            >
+   306→              {n}
+   307→              <span className={`absolute top-0.5 right-0.5 size-1.5 rounded-full ${numColor(n)}`} />
+   308→            </button>
+   309→          ))}
+   310→        </div>
+   311→      </CardContent>
+   312→    </Card>
+   313→  )
+   314→}
+   315→
+   316→// =================== AI Ensemble Recommendation Card ===================
+   317→function AIEnsembleCard({ ensemble, entryCount, onToggleModels, showModels }: {
+   318→  ensemble: EnsembleResult | null
+   319→  entryCount: number
+   320→  onToggleModels: () => void
+   321→  showModels: boolean
+   322→}) {
+   323→  if (entryCount === 0) {
+   324→    return (
+   325→      <Card className="border-dashed border-fuchsia-500/40">
+   326→        <CardContent className="p-5 text-center">
+   327→          <Brain className="size-8 mx-auto mb-2 text-fuchsia-500" />
+   328→          <p className="text-sm font-semibold">AI Ensemble Ready · {TOTAL_MODELS} Models</p>
+   329→          <p className="text-xs text-muted-foreground mt-1">Tap a WIN or MISS number button below to activate the self-learning ensemble.</p>
+   330→        </CardContent>
+   331→      </Card>
+   332→    )
+   333→  }
+   334→  if (!ensemble || entryCount < 2) {
+   335→    return (
+   336→      <Card className="border-dashed border-fuchsia-500/40">
+   337→        <CardContent className="p-5 text-center">
+   338→          <Brain className="size-8 mx-auto mb-2 text-fuchsia-500" />
+   339→          <p className="text-sm font-semibold">Collecting data… ({entryCount}/2)</p>
+   340→          <p className="text-xs text-muted-foreground mt-1">Add {2 - entryCount} more spin{2 - entryCount > 1 ? 's' : ''} to start the AI ensemble.</p>
+   341→        </CardContent>
+   342→      </Card>
+   343→    )
+   344→  }
+   345→
+   346→  const e = ensemble
+   347→  const isBetWin = e.decision === 'BET WIN'
+   348→  const isBetMiss = e.decision === 'BET MISS'
+   349→  const isWait = e.decision === 'WAIT'
+   350→  const bg = isBetWin
+   351→    ? 'from-emerald-600 to-emerald-700'
+   352→    : isBetMiss
+   353→      ? 'from-rose-600 to-rose-700'
+   354→      : isWait
+   355→        ? 'from-amber-500 to-amber-600'
+   356→        : 'from-zinc-600 to-zinc-700'
+   357→  const icon = isBetWin ? <Target className="size-7" />
+   358→    : isBetMiss ? <TrendingDown className="size-7" />
+   359→      : isWait ? <Clock className="size-7" />
+   360→        : <Ban className="size-7" />
+   361→  const subtitle = isBetWin ? 'AI consensus: bet WIN numbers'
+   362→    : isBetMiss ? 'AI consensus: bet MISS (misses clustering)'
+   363→      : isWait ? 'AI models warming up — wait for stronger signal'
+   364→        : 'No AI consensus — skip this round'
+   365→  const directionBadge = isBetWin
+   366→    ? <span className="inline-flex items-center gap-1 bg-white/25 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider">↑ WIN</span>
+   367→    : isBetMiss
+   368→      ? <span className="inline-flex items-center gap-1 bg-white/25 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider">↓ MISS</span>
+   369→      : null
+   370→
+   371→  const winPct = e.totalWeighted > 0 ? (e.winWeighted / e.totalWeighted) * 100 : 0
+   372→  const missPct = e.totalWeighted > 0 ? (e.missWeighted / e.totalWeighted) * 100 : 0
+   373→
+   374→  return (
+   375→    <Card className={`border-0 bg-gradient-to-br ${bg} text-white shadow-xl overflow-hidden`}>
+   376→      <CardContent className="p-4 sm:p-5">
+   377→        {/* Header row */}
+   378→        <div className="flex items-center gap-3 sm:gap-4">
+   379→          <div className="size-12 sm:size-14 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+   380→            {icon}
+   381→          </div>
+   382→          <div className="flex-1 min-w-0">
+   383→            <div className="flex items-center gap-2 flex-wrap">
+   384→              <p className="text-[10px] sm:text-xs uppercase tracking-widest opacity-80 flex items-center gap-1">
+   385→                <Brain className="size-3" /> AI Ensemble · {e.activeModels}/{e.totalModels} models voting
+   386→              </p>
+   387→              {directionBadge}
+   388→            </div>
+   389→            <p className="text-2xl sm:text-3xl font-black leading-none">{e.decision}</p>
+   390→            <p className="text-xs sm:text-sm opacity-90 mt-0.5">{subtitle}</p>
+   391→          </div>
+   392→          <div className="hidden sm:grid grid-cols-3 gap-3 text-center shrink-0">
+   393→            <MiniScore label="Confidence" value={e.confidence} />
+   394→            <MiniScore label="Consensus" value={e.consensus} />
+   395→            <MiniScore label="AI Accuracy" value={e.ensembleAccuracy} />
+   396→          </div>
+   397→        </div>
+   398→
+   399→        {/* Mobile scores */}
+   400→        <div className="grid grid-cols-3 gap-3 mt-3 sm:hidden text-center">
+   401→          <MiniScore label="Conf." value={e.confidence} />
+   402→          <MiniScore label="Consensus" value={e.consensus} />
+   403→          <MiniScore label="Accuracy" value={e.ensembleAccuracy} />
+   404→        </div>
+   405→
+   406→        {/* Vote breakdown bar */}
+   407→        <div className="mt-3 pt-3 border-t border-white/20">
+   408→          <div className="flex items-center justify-between text-[10px] uppercase tracking-wider opacity-80 mb-1.5">
+   409→            <span className="flex items-center gap-1">
+   410→              <TrendingUp className="size-3" /> WIN votes: {e.winModels} ({winPct.toFixed(0)}%)
+   411→            </span>
+   412→            <span className="flex items-center gap-1">
+   413→              MISS votes: {e.missModels} ({missPct.toFixed(0)}%) <TrendingDown className="size-3" />
+   414→            </span>
+   415→          </div>
+   416→          <div className="flex h-3 rounded-full overflow-hidden bg-white/20">
+   417→            <div className="bg-emerald-300 transition-all" style={{ width: `${winPct}%` }} />
+   418→            <div className="bg-rose-300 transition-all" style={{ width: `${missPct}%` }} />
+   419→          </div>
+   420→          <div className="flex justify-between text-[10px] opacity-70 mt-1">
+   421→            <span>weighted: {e.winWeighted.toFixed(0)}</span>
+   422→            <span>{e.missWeighted.toFixed(0)} :weighted</span>
+   423→          </div>
+   424→        </div>
+   425→
+   426→        {/* Learning stats */}
+   427→        <div className="mt-3 pt-3 border-t border-white/20 grid grid-cols-3 gap-3 text-center text-[11px]">
+   428→          <div>
+   429→            <p className="opacity-70 uppercase tracking-wider">Predictions Evaluated</p>
+   430→            <p className="text-lg font-bold tabular-nums">{e.totalEvaluated}</p>
+   431→          </div>
+   432→          <div>
+   433→            <p className="opacity-70 uppercase tracking-wider">Ensemble Accuracy</p>
+   434→            <p className="text-lg font-bold tabular-nums">{e.ensembleAccuracy}%</p>
+   435→          </div>
+   436→          <div>
+   437→            <p className="opacity-70 uppercase tracking-wider">Active Models</p>
+   438→            <p className="text-lg font-bold tabular-nums">{e.activeModels}/{e.totalModels}</p>
+   439→          </div>
+   440→        </div>
+   441→
+   442→        {/* Toggle model list */}
+   443→        <button
+   444→          onClick={onToggleModels}
+   445→          className="mt-3 w-full text-xs opacity-90 hover:opacity-100 flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-white/10 hover:bg-white/20 transition-colors"
+   446→        >
+   447→          <Cpu className="size-3.5" />
+   448→          {showModels ? 'Hide' : 'Show'} all {e.totalModels} model votes
+   449→          {showModels ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+   450→        </button>
+   451→      </CardContent>
+   452→    </Card>
+   453→  )
+   454→}
+   455→
+   456→// =================== Model Leaderboard / Votes Panel ===================
+   457→function ModelVotesPanel({ ensemble }: { ensemble: EnsembleResult }) {
+   458→  const e = ensemble
+   459→  // Sort: voting models first (by effectiveWeight desc), then HOLDs
+   460→  const sorted = [...e.votes].sort((a, b) => {
+   461→    if (a.output.prediction !== 'HOLD' && b.output.prediction === 'HOLD') return -1
+   462→    if (a.output.prediction === 'HOLD' && b.output.prediction !== 'HOLD') return 1
+   463→    return b.effectiveWeight - a.effectiveWeight
+   464→  })
+   465→
+   466→  return (
+   467→    <Card>
+   468→      <CardHeader className="pb-2">
+   469→        <CardTitle className="text-sm flex items-center gap-2">
+   470→          <Brain className="size-4 text-fuchsia-500" /> AI Model Votes &amp; Learning
+   471→        </CardTitle>
+   472→        <CardDescription className="text-xs">
+   473→          {e.totalModels} models · {e.activeModels} voting · {e.holdModels} on hold · ensemble accuracy {e.ensembleAccuracy}%
+   474→        </CardDescription>
+   475→      </CardHeader>
+   476→      <CardContent>
+   477→        {/* Top performers */}
+   478→        <div className="mb-3">
+   479→          <p className="text-xs font-semibold text-muted-foreground mb-1.5 flex items-center gap-1.5">
+   480→            <Trophy className="size-3.5 text-amber-500" /> Top Performers (by recent accuracy, min 5 predictions)
+   481→          </p>
+   482→          <div className="flex flex-wrap gap-1.5">
+   483→            {e.votes
+   484→              .filter((v) => v.stats.total >= 5)
+   485→              .sort((a, b) => {
+   486→                const aAcc = a.stats.recent.length ? a.stats.recent.reduce((x, y) => x + y, 0) / a.stats.recent.length : 0
+   487→                const bAcc = b.stats.recent.length ? b.stats.recent.reduce((x, y) => x + y, 0) / b.stats.recent.length : 0
+   488→                return bAcc - aAcc
+   489→              })
+   490→              .slice(0, 6)
+   491→              .map((v) => {
+   492→                const acc = v.stats.recent.length ? v.stats.recent.reduce((x, y) => x + y, 0) / v.stats.recent.length * 100 : 0
+   493→                return (
+   494→                  <Badge key={v.id} variant="outline" className="text-[10px] gap-1">
+   495→                    {v.name}
+   496→                    <span className={acc >= 50 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>
+   497→                      {acc.toFixed(0)}%
+   498→                    </span>
+   499→                  </Badge>
+   500→                )
+   501→              })}
+   502→            {e.votes.filter((v) => v.stats.total >= 5).length === 0 && (
+   503→              <p className="text-[11px] text-muted-foreground italic">Keep logging spins — models need ≥5 predictions to rank.</p>
+   504→            )}
+   505→          </div>
+   506→        </div>
+   507→
+   508→        <Separator className="mb-3" />
+   509→
+   510→        {/* All models list */}
+   511→        <div className="max-h-96 overflow-y-auto space-y-1 pr-1 custom-scroll">
+   512→          {sorted.map((v) => {
+   513→            const acc = v.stats.recent.length ? v.stats.recent.reduce((x, y) => x + y, 0) / v.stats.recent.length * 100 : 0
+   514→            const predColor = v.output.prediction === 'WIN' ? 'bg-emerald-500'
+   515→              : v.output.prediction === 'MISS' ? 'bg-rose-500'
+   516→                : 'bg-zinc-400'
+   517→            return (
+   518→              <div key={v.id} className="flex items-center gap-2 text-xs py-1 px-2 rounded hover:bg-muted/50">
+   519→                <span className={`size-2 rounded-full shrink-0 ${predColor}`} title={v.output.prediction} />
+   520→                <div className="flex-1 min-w-0">
+   521→                  <p className="font-medium truncate">{v.name}</p>
+   522→                  <p className="text-[10px] text-muted-foreground truncate">{v.description}</p>
+   523→                </div>
+   524→                <div className="text-right shrink-0">
+   525→                  <p className="font-bold tabular-nums">
+   526→                    {v.output.prediction === 'HOLD' ? <span className="text-muted-foreground">HOLD</span> : v.output.prediction}
+   527→                    {v.output.confidence > 0 && <span className="text-[10px] text-muted-foreground ml-1">{v.output.confidence.toFixed(0)}%</span>}
+   528→                  </p>
+   529→                  <p className="text-[10px] text-muted-foreground tabular-nums">
+   530→                    w={v.stats.weight.toFixed(2)} · acc={acc.toFixed(0)}% · n={v.stats.total}
+   531→                  </p>
+   532→                </div>
+   533→              </div>
+   534→            )
+   535→          })}
+   536→        </div>
+   537→      </CardContent>
+   538→    </Card>
+   539→  )
+   540→}
+   541→
+   542→// =================== Live Recommendation Card (Classical Engine) ===================
+   543→function RecommendationCard({ result, entryCount }: { result: AnalysisResult; entryCount: number }) {
+   544→  if (entryCount === 0) {
+   545→    return (
+   546→      <Card className="border-dashed border-amber-500/40">
+   547→        <CardContent className="p-5 text-center">
+   548→          <Crosshair className="size-8 mx-auto mb-2 text-amber-500" />
+   549→          <p className="text-sm font-semibold">No data yet</p>
+   550→          <p className="text-xs text-muted-foreground mt-1">Tap a WIN or MISS number button below to log your first spin.</p>
+   551→        </CardContent>
+   552→      </Card>
+   553→    )
+   554→  }
+   555→  if (result.error || entryCount < 2) {
+   556→    return (
+   557→      <Card className="border-dashed border-amber-500/40">
+   558→        <CardContent className="p-5 text-center">
+   559→          <Crosshair className="size-8 mx-auto mb-2 text-amber-500" />
+   560→          <p className="text-sm font-semibold">Collecting data… ({entryCount}/2)</p>
+   561→          <p className="text-xs text-muted-foreground mt-1">Add {2 - entryCount} more spin{2 - entryCount > 1 ? 's' : ''} to start the analysis engine.</p>
+   562→        </CardContent>
+   563→      </Card>
+   564→    )
+   565→  }
+   566→
+   567→  const a = result.action
+   568→  // 4 states: BET WIN (emerald), BET MISS (rose), WAIT (amber), SKIP (zinc/neutral)
+   569→  const isBetWin = a.action === 'BET WIN'
+   570→  const isBetMiss = a.action === 'BET MISS'
+   571→  const isWait = a.action === 'WAIT'
+   572→  const bg = isBetWin
+   573→    ? 'from-emerald-600 to-emerald-700'
+   574→    : isBetMiss
+   575→      ? 'from-rose-600 to-rose-700'
+   576→      : isWait
+   577→        ? 'from-amber-500 to-amber-600'
+   578→        : 'from-zinc-600 to-zinc-700'
+   579→  const icon = isBetWin ? <Target className="size-7" />
+   580→    : isBetMiss ? <TrendingDown className="size-7" />
+   581→      : isWait ? <Clock className="size-7" />
+   582→        : <Ban className="size-7" />
+   583→  const subtitle = isBetWin ? 'Bet on WIN numbers — strong edge armed'
+   584→    : isBetMiss ? 'Bet on MISS — misses are clustering, expect a loss'
+   585→      : isWait ? 'Do not bet yet — wait for the trigger'
+   586→        : 'No edge on either side — skip this round'
+   587→  const betDirectionBadge = isBetWin
+   588→    ? <span className="inline-flex items-center gap-1 bg-white/25 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider">↑ WIN side</span>
+   589→    : isBetMiss
+   590→      ? <span className="inline-flex items-center gap-1 bg-white/25 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider">↓ MISS side</span>
+   591→      : null
+   592→
+   593→  return (
+   594→    <Card className={`border-0 bg-gradient-to-br ${bg} text-white shadow-xl overflow-hidden`}>
+   595→      <CardContent className="p-4 sm:p-5">
+   596→        <div className="flex items-center gap-3 sm:gap-4">
+   597→          <div className="size-12 sm:size-14 rounded-full bg-white/20 flex items-center justify-center shrink-0">
+   598→            {icon}
+   599→          </div>
+   600→          <div className="flex-1 min-w-0">
+   601→            <div className="flex items-center gap-2 flex-wrap">
+   602→              <p className="text-[10px] sm:text-xs uppercase tracking-widest opacity-80">System Recommendation</p>
+   603→              {betDirectionBadge}
+   604→            </div>
+   605→            <p className="text-2xl sm:text-3xl font-black leading-none">{a.action}</p>
+   606→            <p className="text-xs sm:text-sm opacity-90 mt-0.5">{subtitle}</p>
+   607→          </div>
+   608→          <div className="hidden sm:grid grid-cols-3 gap-3 text-center shrink-0">
+   609→            <MiniScore label="Confidence" value={a.confidence} />
+   610→            <MiniScore label="Risk" value={a.risk} invert />
+   611→            <MiniScore label="Evidence" value={a.evidence} />
+   612→          </div>
+   613→        </div>
+   614→        {/* Mobile scores */}
+   615→        <div className="grid grid-cols-3 gap-3 mt-3 sm:hidden text-center">
+   616→          <MiniScore label="Conf." value={a.confidence} />
+   617→          <MiniScore label="Risk" value={a.risk} invert />
+   618→          <MiniScore label="Evidence" value={a.evidence} />
+   619→        </div>
+   620→        {/* Edge comparison bar (WIN vs MISS) */}
+   621→        {(isBetWin || isBetMiss || isWait) && (
+   622→          <div className="mt-3 pt-3 border-t border-white/20">
+   623→            <div className="flex items-center justify-between text-[10px] uppercase tracking-wider opacity-80 mb-1.5">
+   624→              <span>WIN-side edge</span>
+   625→              <span>MISS-side edge</span>
+   626→            </div>
+   627→            <div className="flex items-center gap-2">
+   628→              <span className={`text-sm font-bold tabular-nums ${a.currentWinEdge >= 0 ? 'text-emerald-100' : 'text-rose-100'}`}>
+   629→                {a.currentWinEdge >= 0 ? '+' : ''}{a.currentWinEdge.toFixed(1)}
+   630→              </span>
+   631→              <div className="flex-1 h-2 bg-white/20 rounded-full overflow-hidden flex">
+   632→                <div className="bg-emerald-300" style={{ width: `${Math.max(0, Math.min(50, a.currentWinEdge * 3))}%` }} />
+   633→                <div className="ml-auto bg-rose-300" style={{ width: `${Math.max(0, Math.min(50, a.currentMissEdge * 3))}%` }} />
+   634→              </div>
+   635→              <span className={`text-sm font-bold tabular-nums ${a.currentMissEdge >= 0 ? 'text-rose-100' : 'text-emerald-100'}`}>
+   636→                {a.currentMissEdge >= 0 ? '+' : ''}{a.currentMissEdge.toFixed(1)}
+   637→              </span>
+   638→            </div>
+   639→            <p className="text-[10px] opacity-70 mt-1 text-center">need +3.0 pts on either side to arm a BET</p>
+   640→          </div>
+   641→        )}
+   642→        {a.reasoning.length > 0 && (
+   643→          <div className="mt-3 pt-3 border-t border-white/20 space-y-1">
+   644→            {a.reasoning.slice(0, 3).map((r, i) => (
+   645→              <p key={i} className="text-xs sm:text-sm opacity-95 flex gap-1.5">
+   646→                <span className="opacity-70 shrink-0">→</span>
+   647→                <span>{r}</span>
+   648→              </p>
+   649→            ))}
+   650→          </div>
+   651→        )}
+   652→      </CardContent>
+   653→    </Card>
+   654→  )
+   655→}
+   656→
+   657→function MiniScore({ label, value, invert = false }: { label: string; value: number; invert?: boolean }) {
+   658→  const tone = invert
+   659→    ? value > 60 ? 'text-rose-200' : value > 40 ? 'text-amber-100' : 'text-emerald-100'
+   660→    : value > 60 ? 'text-emerald-100' : value > 40 ? 'text-amber-100' : 'text-rose-200'
+   661→  return (
+   662→    <div>
+   663→      <p className="text-[9px] uppercase tracking-wider opacity-80">{label}</p>
+   664→      <p className={`text-xl font-bold tabular-nums ${tone}`}>{value}</p>
+   665→    </div>
+   666→  )
+   667→}
+   668→
+   669→// =================== Full Results (detailed analysis) ===================
+   670→function Results({ result }: { result: AnalysisResult }) {
+   671→  const r = result
+   672→  return (
+   673→    <div className="space-y-4 pt-2">
+   674→      <Separator />
+   675→      <h2 className="text-sm font-bold text-muted-foreground uppercase tracking-wider flex items-center gap-2">
+   676→        <FlaskConical className="size-4" /> Detailed Analysis
+   677→      </h2>
+   678→
+   679→      {/* Verdict Card */}
+   680→      <Card>
+   681→        <CardHeader>
+   682→          <CardTitle className="flex items-center gap-2 text-base">
+   683→            <Scale className="size-4 text-rose-500" /> Final Survivor Verdict
+   684→          </CardTitle>
+   685→        </CardHeader>
+   686→        <CardContent className="space-y-4 text-sm">
+   687→          <div>
+   688→            <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 mb-1 flex items-center gap-1.5">
+   689→              <TrendingUp className="size-3.5" /> Strongest Historical Edge
+   690→            </p>
+   691→            <p className="text-muted-foreground">{r.verdict.strongestEdge}</p>
+   692→          </div>
+   693→          <div>
+   694→            <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mb-1 flex items-center gap-1.5">
+   695→              <TrendingDown className="size-3.5" /> Biggest Trap
+   696→            </p>
+   697→            <p className="text-muted-foreground">{r.verdict.biggestTrap}</p>
+   698→          </div>
+   699→          <Separator />
+   700→          <div>
+   701→            <p className="text-xs font-semibold mb-1 flex items-center gap-1.5">
+   702→              <Zap className="size-3.5 text-amber-500" /> Conditional Arming
+   703→            </p>
+   704→            <ul className="space-y-1 text-muted-foreground">
+   705→              {r.verdict.conditionalArming.map((c, i) => (
+   706→                <li key={i} className="flex gap-2"><span className="opacity-60">•</span><span>{c}</span></li>
+   707→              ))}
+   708→            </ul>
+   709→          </div>
+   710→        </CardContent>
+   711→      </Card>
+   712→
+   713→      {/* Overview + Current State */}
+   714→      <div className="grid md:grid-cols-2 gap-4">
+   715→        <Card>
+   716→          <CardHeader><CardTitle className="text-base flex items-center gap-2"><Layers className="size-4 text-rose-500" /> Sequence Overview</CardTitle></CardHeader>
+   717→          <CardContent className="space-y-3">
+   718→            <div className="grid grid-cols-2 gap-3 text-sm">
+   719→              <Stat label="Total Samples" value={r.overview.total.toLocaleString()} />
+   720→              <Stat label="Win Count" value={r.overview.winCount.toLocaleString()} valueClass="text-emerald-600 dark:text-emerald-400" />
+   721→              <Stat label="Miss Count" value={r.overview.missCount.toLocaleString()} valueClass="text-rose-600 dark:text-rose-400" />
+   722→              <Stat label="Win Rate" value={`${r.overview.winRate.toFixed(2)}%`} valueClass="font-bold" />
+   723→            </div>
+   724→            <div>
+   725→              <div className="flex justify-between text-xs mb-1">
+   726→                <span className="text-emerald-600 dark:text-emerald-400">Win {r.overview.winRate.toFixed(1)}%</span>
+   727→                <span className="text-rose-600 dark:text-rose-400">Miss {r.overview.missRate.toFixed(1)}%</span>
+   728→              </div>
+   729→              <div className="h-2.5 rounded-full bg-rose-500/30 overflow-hidden">
+   730→                <div className="h-full bg-emerald-500" style={{ width: `${r.overview.winRate}%` }} />
+   731→              </div>
+   732→            </div>
+   733→          </CardContent>
+   734→        </Card>
+   735→        <Card>
+   736→          <CardHeader><CardTitle className="text-base flex items-center gap-2"><Activity className="size-4 text-rose-500" /> Current State</CardTitle></CardHeader>
+   737→          <CardContent className="space-y-3 text-sm">
+   738→            <Stat label="Current Streak" value={r.current.currentStreak} valueClass="font-bold" />
+   739→            <div>
+   740→              <p className="text-xs text-muted-foreground mb-1">Last 5 (oldest → newest)</p>
+   741→              <div className="flex gap-1.5 flex-wrap">
+   742→                {r.current.last5.map((o, i) => (
+   743→                  <span key={i} className={`size-7 rounded flex items-center justify-center text-xs font-bold ${o === 'WIN' ? 'bg-emerald-500 text-white' : 'bg-rose-500 text-white'}`}>
+   744→                    {o === 'WIN' ? 'W' : 'M'}
+   745→                  </span>
+   746→                ))}
+   747→              </div>
+   748→            </div>
+   749→            <Stat label="Momentum" value={`${r.current.momentumLabel} (${r.current.momentumDelta >= 0 ? '+' : ''}${r.current.momentumDelta.toFixed(1)} pts)`} />
+   750→            <Stat label="Phase" value={r.current.phase} />
+   751→            <Stat label="Market State" value={r.current.marketState} />
+   752→          </CardContent>
+   753→        </Card>
+   754→      </div>
+   755→
+   756→      {/* Streak Analysis */}
+   757→      <Card>
+   758→        <CardHeader><CardTitle className="text-base flex items-center gap-2"><Repeat className="size-4 text-rose-500" /> Streak Analysis</CardTitle></CardHeader>
+   759→        <CardContent className="space-y-4">
+   760→          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+   761→            <Stat label="Longest Win" value={r.streak.longestWin} valueClass="text-emerald-600 dark:text-emerald-400 font-bold" />
+   762→            <Stat label="Longest Miss" value={r.streak.longestMiss} valueClass="text-rose-600 dark:text-rose-400 font-bold" />
+   763→            <Stat label="Avg Win Streak" value={r.streak.avgWin.toFixed(2)} />
+   764→            <Stat label="Avg Miss Streak" value={r.streak.avgMiss.toFixed(2)} />
+   765→            <Stat label="Total Win Runs" value={r.streak.totalWinRuns} />
+   766→            <Stat label="Total Miss Runs" value={r.streak.totalMissRuns} />
+   767→          </div>
+   768→          {r.streak.missRunDistribution.length > 0 && (
+   769→            <div>
+   770→              <p className="text-xs text-muted-foreground mb-2">Miss-streak length distribution</p>
+   771→              <div className="max-h-40 overflow-y-auto space-y-1 pr-2 custom-scroll">
+   772→                {r.streak.missRunDistribution.map((d) => (
+   773→                  <div key={d.len} className="flex items-center gap-2 text-xs">
+   774→                    <span className="w-16 text-muted-foreground">Len {d.len}</span>
+   775→                    <div className="flex-1 h-2 bg-muted rounded overflow-hidden">
+   776→                      <div className="h-full bg-rose-500/70" style={{ width: `${d.pct}%` }} />
+   777→                    </div>
+   778→                    <span className="w-20 text-right tabular-nums">{d.count} ({d.pct.toFixed(1)}%)</span>
+   779→                  </div>
+   780→                ))}
+   781→              </div>
+   782→            </div>
+   783→          )}
+   784→        </CardContent>
+   785→      </Card>
+   786→
+   787→      {/* Transition Analysis */}
+   788→      <Card>
+   789→        <CardHeader><CardTitle className="text-base flex items-center gap-2"><Gauge className="size-4 text-rose-500" /> Transition Analysis</CardTitle></CardHeader>
+   790→        <CardContent className="space-y-4">
+   791→          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+   792→            <TransitionBox label="Win → Win" count={r.transitions.WW} pct={r.transitions.pWW} color="emerald" />
+   793→            <TransitionBox label="Win → Miss" count={r.transitions.WM} pct={r.transitions.pWM} color="amber" />
+   794→            <TransitionBox label="Miss → Win" count={r.transitions.MW} pct={r.transitions.pMW} color="sky" />
+   795→            <TransitionBox label="Miss → Miss" count={r.transitions.MM} pct={r.transitions.pMM} color="rose" />
+   796→          </div>
+   797→          <div className="grid sm:grid-cols-3 gap-3 text-sm">
+   798→            <Stat label="Transition Bias" value={r.transitions.bias} valueClass="font-semibold" />
+   799→            <Stat label="Persistence Avg" value={`${r.transitions.persistenceAvg.toFixed(1)}%`} />
+   800→            <Stat label="Edge P(W|W)−P(W|M)" value={`${r.transitions.edge >= 0 ? '+' : ''}${r.transitions.edge.toFixed(2)} pts`} valueClass={r.transitions.edge >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'} />
+   801→          </div>
+   802→        </CardContent>
+   803→      </Card>
+   804→
+   805→      {/* Multi-Timeframe */}
+   806→      <Card>
+   807→        <CardHeader><CardTitle className="text-base flex items-center gap-2"><Clock className="size-4 text-rose-500" /> Multi-Timeframe Analysis</CardTitle></CardHeader>
+   808→        <CardContent className="space-y-4">
+   809→          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+   810→            <TfBox tf={r.multiTimeframe.last10} />
+   811→            <TfBox tf={r.multiTimeframe.last25} />
+   812→            <TfBox tf={r.multiTimeframe.last50} />
+   813→            <TfBox tf={r.multiTimeframe.full} />
+   814→          </div>
+   815→          <div className="flex items-center justify-between text-sm pt-2 border-t border-border/60">
+   816→            <span className="text-muted-foreground">Consensus</span>
+   817→            <Badge variant="outline" className="font-semibold">{r.multiTimeframe.consensus} ({r.multiTimeframe.consensusCount})</Badge>
+   818→          </div>
+   819→        </CardContent>
+   820→      </Card>
+   821→
+   822→      {/* Pattern Discovery */}
+   823→      <Card>
+   824→        <CardHeader>
+   825→          <CardTitle className="text-base flex items-center gap-2"><FlaskConical className="size-4 text-rose-500" /> Pattern Discovery</CardTitle>
+   826→          <CardDescription>Both WIN-side and MISS-side edges — the system bets whichever side is stronger.</CardDescription>
+   827→        </CardHeader>
+   828→        <CardContent className="space-y-5">
+   829→          <div>
+   830→            <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 mb-2 flex items-center gap-1.5">
+   831→              <TrendingUp className="size-3.5" /> WIN-Streak Continuation → BET WIN (P(WIN | k wins))
+   832→            </p>
+   833→            <div className="space-y-1.5">
+   834→              {r.patterns.continuation.map((c) => (
+   835→                <EdgeRow key={c.k} label={`After ${c.k} ${c.k === 1 ? 'win' : 'wins'}`} winRate={c.winRate} edge={c.edge} count={c.count} positive />
+   836→              ))}
+   837→            </div>
+   838→          </div>
+   839→          <div>
+   840→            <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mb-2 flex items-center gap-1.5">
+   841→              <TrendingDown className="size-3.5" /> MISS-Streak Continuation → BET MISS (P(MISS | k misses))
+   842→            </p>
+   843→            <div className="space-y-1.5">
+   844→              {r.patterns.missContinuation.map((m) => (
+   845→                <EdgeRow key={m.k} label={`After ${m.k} miss${m.k > 1 ? 'es' : ''}`} winRate={m.missRate} edge={m.edge} count={m.count} positive={m.edge > 0} />
+   846→              ))}
+   847→            </div>
+   848→          </div>
+   849→          <Separator />
+   850→          <div>
+   851→            <p className="text-xs font-semibold text-muted-foreground mb-2 flex items-center gap-1.5">
+   852→              <TrendingDown className="size-3.5" /> WIN Recovery → BET WIN after misses (P(WIN | k misses)) — usually a trap
+   853→            </p>
+   854→            <div className="space-y-1.5">
+   855→              {r.patterns.recovery.map((rr) => (
+   856→                <EdgeRow key={rr.k} label={`After ${rr.k} miss${rr.k > 1 ? 'es' : ''}`} winRate={rr.winRate} edge={rr.edge} count={rr.count} positive={false} />
+   857→              ))}
+   858→            </div>
+   859→          </div>
+   860→          <div>
+   861→            <p className="text-xs font-semibold text-muted-foreground mb-2 flex items-center gap-1.5">
+   862→              <TrendingUp className="size-3.5" /> MISS Reversal → BET MISS after wins (P(MISS | k wins)) — usually a trap
+   863→            </p>
+   864→            <div className="space-y-1.5">
+   865→              {r.patterns.winReversal.map((w) => (
+   866→                <EdgeRow key={w.k} label={`After ${w.k} ${w.k === 1 ? 'win' : 'wins'}`} winRate={w.missRate} edge={w.edge} count={w.count} positive={w.edge > 0} />
+   867→              ))}
+   868→            </div>
+   869→          </div>
+   870→          <Separator />
+   871→          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+   872→            <Stat label="Alternating (full)" value={`${r.patterns.alternatingFull.toFixed(1)}%`} />
+   873→            <Stat label="Alternating (last 25)" value={`${r.patterns.alternatingLast25.toFixed(1)}%`} />
+   874→            <Stat label="False Recovery (0,1,0)" value={r.patterns.falseRecoveryCount} />
+   875→            <Stat label="MM cluster (last 50)" value={r.patterns.recentMMcluster} valueClass={r.patterns.recentMMcluster > 12 ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''} />
+   876→          </div>
+   877→          {r.patterns.blockRepeats.length > 0 && (
+   878→            <div>
+   879→              <p className="text-xs text-muted-foreground mb-2">Repeating block patterns</p>
+   880→              <div className="flex flex-wrap gap-2">
+   881→                {r.patterns.blockRepeats.map((b) => (
+   882→                  <Badge key={b.size} variant="outline" className="font-mono">
+   883→                    {b.block} ×{b.count} <span className="opacity-60 ml-1">({b.pct.toFixed(0)}%)</span>
+   884→                  </Badge>
+   885→                ))}
+   886→              </div>
+   887→            </div>
+   888→          )}
+   889→        </CardContent>
+   890→      </Card>
+   891→
+   892→      {/* Pattern Scores */}
+   893→      <Card>
+   894→        <CardHeader><CardTitle className="text-base flex items-center gap-2"><Target className="size-4 text-rose-500" /> Pattern Scores</CardTitle></CardHeader>
+   895→        <CardContent className="space-y-5">
+   896→          <ScoreBlock title="Continuation Pattern" scores={r.patternScores.continuation} positive />
+   897→          <ScoreBlock title="Recovery Pattern" scores={r.patternScores.recovery} positive={false} />
+   898→        </CardContent>
+   899→      </Card>
+   900→
+   901→      {/* Safe Window + Contradiction */}
+   902→      <div className="grid md:grid-cols-2 gap-4">
+   903→        <Card>
+   904→          <CardHeader><CardTitle className="text-base flex items-center gap-2"><ShieldCheck className="size-4 text-emerald-500" /> Safe Window Analysis</CardTitle></CardHeader>
+   905→          <CardContent className="space-y-2.5 text-sm">
+   906→            <SafeRow label="Best Entry" value={r.safeWindow.bestEntry} positive />
+   907→            <SafeRow label="Best Continuation" value={r.safeWindow.bestContinuation} positive />
+   908→            <SafeRow label="Best Recovery Zone" value={r.safeWindow.bestRecoveryZone} />
+   909→            <Separator />
+   910→            <SafeRow label="Worst Entry" value={r.safeWindow.worstEntry} negative />
+   911→            <SafeRow label="Worst Trap Zone" value={r.safeWindow.worstTrapZone} negative />
+   912→          </CardContent>
+   913→        </Card>
+   914→        <Card>
+   915→          <CardHeader><CardTitle className="text-base flex items-center gap-2"><Eye className="size-4 text-amber-500" /> Contradiction Check</CardTitle></CardHeader>
+   916→          <CardContent className="space-y-3 text-sm">
+   917→            <div>
+   918→              <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 mb-1 flex items-center gap-1.5"><Eye className="size-3.5" /> Supporting Evidence</p>
+   919→              {r.contradiction.supporting.length ? (
+   920→                <ul className="space-y-1 text-muted-foreground">{r.contradiction.supporting.map((s, i) => <li key={i} className="flex gap-2"><span className="opacity-60">+</span><span>{s}</span></li>)}</ul>
+   921→              ) : <p className="text-muted-foreground italic">None</p>}
+   922→            </div>
+   923→            <div>
+   924→              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400 mb-1 flex items-center gap-1.5"><EyeOff className="size-3.5" /> Conflicting Evidence</p>
+   925→              {r.contradiction.conflicting.length ? (
+   926→                <ul className="space-y-1 text-muted-foreground">{r.contradiction.conflicting.map((s, i) => <li key={i} className="flex gap-2"><span className="opacity-60">−</span><span>{s}</span></li>)}</ul>
+   927→              ) : <p className="text-muted-foreground italic">None</p>}
+   928→            </div>
+   929→            <Separator />
+   930→            <div className="flex justify-between">
+   931→              <span className="text-muted-foreground">Pattern Validity</span>
+   932→              <Badge variant="outline" className={r.contradiction.validity.startsWith('VALID') && !r.contradiction.validity.includes('NOT') ? 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400' : 'border-amber-500/40 text-amber-600 dark:text-amber-400'}>
+   933→                {r.contradiction.validity}
+   934→              </Badge>
+   935→            </div>
+   936→          </CardContent>
+   937→        </Card>
+   938→      </div>
+   939→
+   940→      {/* Risk Assessment */}
+   941→      <Card>
+   942→        <CardHeader><CardTitle className="text-base flex items-center gap-2"><ShieldAlert className="size-4 text-rose-500" /> Risk Assessment</CardTitle></CardHeader>
+   943→        <CardContent className="space-y-4 text-sm">
+   944→          <div className="flex items-center justify-between">
+   945→            <span className="text-muted-foreground">Risk Level</span>
+   946→            <Badge className={r.risk.level === 'LOW' ? 'bg-emerald-600' : r.risk.level === 'MODERATE' ? 'bg-amber-500' : 'bg-rose-600'}>{r.risk.level}</Badge>
+   947→          </div>
+   948→          {r.risk.dangerZones.length > 0 && (
+   949→            <div>
+   950→              <p className="text-xs font-semibold mb-1.5">Danger Zones</p>
+   951→              <ul className="space-y-1 text-muted-foreground">
+   952→                {r.risk.dangerZones.map((d, i) => <li key={i} className="flex gap-2"><AlertTriangle className="size-3.5 mt-0.5 text-rose-500 shrink-0" /><span>{d}</span></li>)}
+   953→              </ul>
+   954→            </div>
+   955→          )}
+   956→          {r.risk.avoidConditions.length > 0 && (
+   957→            <div>
+   958→              <p className="text-xs font-semibold mb-1.5">Avoid Conditions</p>
+   959→              <ul className="space-y-1 text-muted-foreground">
+   960→                {r.risk.avoidConditions.map((d, i) => <li key={i} className="flex gap-2"><Ban className="size-3.5 mt-0.5 text-rose-500 shrink-0" /><span>{d}</span></li>)}
+   961→              </ul>
+   962→            </div>
+   963→          )}
+   964→        </CardContent>
+   965→      </Card>
+   966→
+   967→      {/* Adaptive Rules */}
+   968→      <Card>
+   969→        <CardHeader><CardTitle className="text-base flex items-center gap-2"><Zap className="size-4 text-rose-500" /> Adaptive Rules</CardTitle></CardHeader>
+   970→        <CardContent className="space-y-3">
+   971→          {r.rules.map((rule, i) => (
+   972→            <div key={i} className="rounded-lg border border-border/60 p-3 bg-muted/30">
+   973→              <p className="text-sm font-semibold mb-1">{rule.title}</p>
+   974→              <p className="text-sm text-muted-foreground">{rule.body}</p>
+   975→            </div>
+   976→          ))}
+   977→        </CardContent>
+   978→      </Card>
+   979→
+   980→      {/* Raw tail */}
+   981→      {r.rawTail && (
+   982→        <Card>
+   983→          <CardHeader>
+   984→            <CardTitle className="text-base flex items-center gap-2"><Layers className="size-4 text-rose-500" /> Last 50 Results</CardTitle>
+   985→            <CardDescription>Chronological (oldest → newest)</CardDescription>
+   986→          </CardHeader>
+   987→          <CardContent>
+   988→            <div className="flex flex-wrap gap-1 max-h-40 overflow-y-auto custom-scroll">
+   989→              {r.rawTail.split('').map((c, i) => (
+   990→                <span key={i} className={`size-5 rounded-sm flex items-center justify-center text-[10px] font-bold ${c === 'W' ? 'bg-emerald-500 text-white' : 'bg-rose-500 text-white'}`}>{c}</span>
+   991→              ))}
+   992→            </div>
+   993→          </CardContent>
+   994→        </Card>
+   995→      )}
+   996→    </div>
+   997→  )
+   998→}
+   999→
+  1000→// =================== small helpers ===================
+  1001→function Stat({ label, value, valueClass = '' }: { label: string; value: string | number; valueClass?: string }) {
+  1002→  return (
+  1003→    <div>
+  1004→      <p className="text-xs text-muted-foreground">{label}</p>
+  1005→      <p className={`font-semibold tabular-nums ${valueClass}`}>{value}</p>
+  1006→    </div>
+  1007→  )
+  1008→}
+  1009→
+  1010→function TransitionBox({ label, count, pct, color }: { label: string; count: number; pct: number; color: 'emerald' | 'amber' | 'sky' | 'rose' }) {
+  1011→  const colorMap = {
+  1012→    emerald: 'bg-emerald-500/15 border-emerald-500/30 text-emerald-700 dark:text-emerald-300',
+  1013→    amber: 'bg-amber-500/15 border-amber-500/30 text-amber-700 dark:text-amber-300',
+  1014→    sky: 'bg-sky-500/15 border-sky-500/30 text-sky-700 dark:text-sky-300',
+  1015→    rose: 'bg-rose-500/15 border-rose-500/30 text-rose-700 dark:text-rose-300',
+  1016→  }
+  1017→  return (
+  1018→    <div className={`rounded-lg border p-3 ${colorMap[color]}`}>
+  1019→      <p className="text-xs opacity-80">{label}</p>
+  1020→      <p className="text-xl font-bold tabular-nums">{count}</p>
+  1021→      <p className="text-xs opacity-80 tabular-nums">{pct.toFixed(1)}%</p>
+  1022→    </div>
+  1023→  )
+  1024→}
+  1025→
+  1026→function TfBox({ tf }: { tf: { label: string; winRate: number; wins: number; losses: number; signal: 'BULLISH' | 'BEARISH' | 'NEUTRAL' } }) {
+  1027→  const sigColor = tf.signal === 'BULLISH' ? 'border-emerald-500/40 text-emerald-600 dark:text-emerald-400'
+  1028→    : tf.signal === 'BEARISH' ? 'border-rose-500/40 text-rose-600 dark:text-rose-400'
+  1029→      : 'border-border text-muted-foreground'
+  1030→  return (
+  1031→    <div className={`rounded-lg border p-3 ${sigColor}`}>
+  1032→      <p className="text-xs opacity-80">{tf.label}</p>
+  1033→      <p className="text-xl font-bold tabular-nums">{tf.winRate.toFixed(1)}%</p>
+  1034→      <p className="text-[10px] opacity-70 tabular-nums">{tf.wins}W / {tf.losses}M</p>
+  1035→      <Badge variant="outline" className={`mt-1 text-[10px] ${sigColor}`}>{tf.signal}</Badge>
+  1036→    </div>
+  1037→  )
+  1038→}
+  1039→
+  1040→function EdgeRow({ label, winRate, edge, count, positive }: { label: string; winRate: number; edge: number; count: number; positive: boolean }) {
+  1041→  const edgeColor = edge > 0 ? 'text-emerald-600 dark:text-emerald-400' : edge < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-muted-foreground'
+  1042→  const barColor = edge > 0 ? 'bg-emerald-500' : edge < 0 ? 'bg-rose-500' : 'bg-muted-foreground'
+  1043→  const width = Math.min(100, Math.max(2, winRate))
+  1044→  return (
+  1045→    <div className="flex items-center gap-2 text-xs">
+  1046→      <span className="w-32 text-muted-foreground shrink-0">{label}</span>
+  1047→      <div className="flex-1 h-2 bg-muted rounded overflow-hidden">
+  1048→        <div className={`h-full ${barColor}`} style={{ width: `${width}%` }} />
+  1049→      </div>
+  1050→      <span className="w-14 text-right tabular-nums">{winRate.toFixed(1)}%</span>
+  1051→      <span className={`w-20 text-right tabular-nums font-semibold ${edgeColor}`}>
+  1052→        {edge >= 0 ? '+' : ''}{edge.toFixed(1)} pts
+  1053→      </span>
+  1054→      <span className="w-16 text-right text-muted-foreground tabular-nums text-[10px]">n={count}</span>
+  1055→    </div>
+  1056→  )
+  1057→}
+  1058→
+  1059→function ScoreBlock({ title, scores, positive }: { title: string; scores: { frequency: number; reliability: number; recency: number; stability: number; edge: number }; positive: boolean }) {
+  1060→  const rows = [
+  1061→    { label: 'Frequency', v: scores.frequency },
+  1062→    { label: 'Reliability', v: scores.reliability },
+  1063→    { label: 'Recency', v: scores.recency },
+  1064→    { label: 'Stability', v: scores.stability },
+  1065→    { label: 'Edge', v: scores.edge },
+  1066→  ]
+  1067→  return (
+  1068→    <div>
+  1069→      <p className={`text-sm font-semibold mb-2 ${positive ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>{title}</p>
+  1070→      <div className="space-y-1.5">
+  1071→        {rows.map((r) => (
+  1072→          <div key={r.label} className="flex items-center gap-2 text-xs">
+  1073→            <span className="w-24 text-muted-foreground">{r.label}</span>
+  1074→            <Progress value={Math.max(0, Math.min(100, r.v * 10))} className="flex-1 h-2" />
+  1075→            <span className="w-10 text-right tabular-nums font-semibold">{r.v.toFixed(1)}</span>
+  1076→          </div>
+  1077→        ))}
+  1078→      </div>
+  1079→    </div>
+  1080→  )
+  1081→}
+  1082→
+  1083→function SafeRow({ label, value, positive, negative }: { label: string; value: string; positive?: boolean; negative?: boolean }) {
+  1084→  const icon = positive ? <ShieldCheck className="size-3.5 text-emerald-500 shrink-0 mt-0.5" />
+  1085→    : negative ? <Ban className="size-3.5 text-rose-500 shrink-0 mt-0.5" />
+  1086→      : <span className="size-3.5 shrink-0 mt-0.5" />
+  1087→  return (
+  1088→    <div className="flex gap-2">
+  1089→      {icon}
+  1090→      <div className="flex-1">
+  1091→        <p className="text-xs text-muted-foreground">{label}</p>
+  1092→        <p className="text-sm">{value}</p>
+  1093→      </div>
+  1094→    </div>
+  1095→  )
+  1096→}
+  1097→
